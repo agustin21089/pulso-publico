@@ -1,4 +1,4 @@
-const CACHE = "pulso-1b1e2f6d-43227497c8be";
+const CACHE = "pulso-1b1e2f6d-1be7f1f5f7b0";
 const CACHE_SCOPE = "pulso-1b1e2f6d-";
 const DATA_ORIGIN = null;
 const base = new URL(self.registration.scope);
