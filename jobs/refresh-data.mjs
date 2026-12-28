@@ -1,113 +1,3 @@
-// scripts/pages-refresh-entry.ts
-import { createHash as createHash5 } from "node:crypto";
-import { readFile as readFile5 } from "node:fs/promises";
-
-// src/ingest-public.ts
-import { readFile as readFile3, writeFile as writeFile3 } from "node:fs/promises";
-import { createHash as createHash3 } from "node:crypto";
-
-// src/connectors/transport.ts
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { createHash } from "node:crypto";
-var exec = promisify(execFile);
-var Transport = class {
-  records = [];
-  offline;
-  acquiredAt;
-  rawRoot;
-  constructor(offline, acquiredAt = (/* @__PURE__ */ new Date()).toISOString(), rawRoot = "data/raw") {
-    this.offline = offline;
-    this.acquiredAt = acquiredAt;
-    this.rawRoot = rawRoot;
-  }
-  async get(name, url, options) {
-    return this.request(name, url, void 0, options);
-  }
-  async post(name, url, payload) {
-    return this.request(name, url, JSON.stringify(payload));
-  }
-  async request(name, url, requestBody, options = { timeoutSeconds: 45, retries: 2 }) {
-    if (!Number.isInteger(options.timeoutSeconds) || options.timeoutSeconds < 1 || options.timeoutSeconds > 45 || !Number.isInteger(options.retries) || options.retries < 0 || options.retries > 2)
-      throw Error("Opciones de transporte inv\xE1lidas");
-    const alias = `${this.rawRoot}/${name}`;
-    let body;
-    let ingested_at = this.acquiredAt;
-    if (this.offline) {
-      body = await readFile(alias, "utf8");
-      const records = JSON.parse(
-        await readFile(`${this.rawRoot}/manifest.json`, "utf8")
-      );
-      const original = records.find((r) => (r.alias ?? r.path) === alias);
-      if (!original) throw Error(`Sin procedencia para ${name}`);
-      if (original.url !== url || (original.method ?? "GET") !== (requestBody === void 0 ? "GET" : "POST") || original.request_body !== requestBody)
-        throw Error(`La solicitud no coincide con la procedencia: ${name}`);
-      if (createHash("sha256").update(body).digest("hex") !== original.sha256)
-        throw Error(`Integridad fallida: ${name}`);
-      ingested_at = original.ingested_at;
-    } else {
-      const result2 = await exec(
-        "curl",
-        [
-          "--fail",
-          "--location",
-          "--silent",
-          "--show-error",
-          "--max-time",
-          String(options.timeoutSeconds),
-          "--retry",
-          String(options.retries),
-          "--retry-delay",
-          "1",
-          "--retry-max-time",
-          String(options.timeoutSeconds * (options.retries + 1)),
-          ...requestBody === void 0 ? [] : [
-            "--request",
-            "POST",
-            "--header",
-            "Content-Type: application/json; charset=utf-8",
-            "--data-binary",
-            requestBody
-          ],
-          url
-        ],
-        { maxBuffer: 40 * 1024 * 1024 }
-      );
-      body = result2.stdout;
-    }
-    const sha256 = createHash("sha256").update(body).digest("hex");
-    const path = `${this.rawRoot}/objects/${sha256}`;
-    await mkdir(`${this.rawRoot}/objects`, { recursive: true });
-    try {
-      await writeFile(path, body, { flag: "wx" });
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      if (createHash("sha256").update(await readFile(path)).digest("hex") !== sha256)
-        throw Error(`Objeto original alterado: ${name}`);
-    }
-    const record = {
-      url,
-      path,
-      alias,
-      sha256,
-      ingested_at,
-      ...requestBody === void 0 ? {} : { method: "POST", request_body: requestBody }
-    };
-    this.records.push(record);
-    return { body, record };
-  }
-  async saveAliases() {
-    for (const r of this.records) {
-      await writeFile(r.alias, await readFile(r.path));
-    }
-    await writeFile(
-      `${this.rawRoot}/manifest.json`,
-      JSON.stringify(this.records, null, 2) + "\n"
-    );
-  }
-};
-
 // src/domain.ts
 function status(value, alert, evacuation) {
   return evacuation !== null && value >= evacuation ? "evacuaci\xF3n" : alert !== null && value >= alert ? "alerta" : alert === null ? "umbral desconocido" : "bajo alerta";
@@ -174,9 +64,10 @@ function timestamp(s) {
     "NOV",
     "DIC"
   ];
-  if (!m || !months.includes(m[2]) || +m[4] > 23 || +m[5] > 59)
+  const month = m?.[2] === "DEC" ? "DIC" : m?.[2];
+  if (!m || !month || !months.includes(month) || +m[4] > 23 || +m[5] > 59)
     throw Error("Fecha/hora PNA inv\xE1lida.");
-  const day = `20${m[3]}-${String(months.indexOf(m[2]) + 1).padStart(2, "0")}-${m[1]}`;
+  const day = `20${m[3]}-${String(months.indexOf(month) + 1).padStart(2, "0")}-${m[1]}`;
   if (!isDay(day)) throw Error("Fecha PNA inexistente.");
   return (/* @__PURE__ */ new Date(`${day}T${m[4]}:${m[5]}:00-03:00`)).toISOString();
 }
@@ -301,6 +192,197 @@ function retainedPnaObservations(previous, station, prior, start, end, acquiredA
     ]
   })).toSorted((a, b) => a.observed_at.localeCompare(b.observed_at));
 }
+
+// src/rosario-feed.ts
+async function fetchRosarioFeed(endpoint, signal) {
+  if (!/^https:\/\/pulso-rosario\.[a-z0-9-]+\.workers\.dev\/v1\/rosario$/.test(endpoint))
+    throw Error("Origen del recolector no permitido");
+  const timeout = AbortSignal.timeout(5e3);
+  const response = await fetch(endpoint, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: "error", cache: "no-store" });
+  if (!response.ok) throw Error("Recolector de Rosario no disponible");
+  const body = await response.text();
+  if (body.length > 65536) throw Error("Respuesta inesperada del recolector");
+  return JSON.parse(body);
+}
+function timestamp2(x) {
+  return typeof x === "string" && Number.isFinite(Date.parse(x)) && new Date(x).toISOString() === x;
+}
+function mergeRosarioFeed(data, payload, now = Date.now()) {
+  const station = data.stations.find((s) => s.id === "ina:34");
+  if (data.metadata.distribution_mode !== "public_observations" || station?.external_id !== "280" || station.name !== "Rosario")
+    throw Error("Destino de Rosario no autorizado");
+  const f = payload;
+  if (f?.version !== 1 || f.port_id !== "280" || f.station_id !== station.id || f.unit !== "m" || f.source !== PNA_CURRENT || !Array.isArray(f.readings) || !f.readings.length || f.readings.length > 168 || typeof f.check?.ok !== "boolean" || !timestamp2(f.check.checked_at) || Date.parse(f.check.checked_at) > now + 6e4)
+    throw Error("Formato del recolector inv\xE1lido");
+  const existing = new Map(data.measurements.filter((m) => m.station_id === station.id).map((m) => [m.observed_at, m.value]));
+  const latest2 = Array.from(existing.keys()).sort().at(-1) ?? "";
+  let previous = "";
+  const added = [];
+  for (const r of f.readings) {
+    if (!timestamp2(r.observed_at) || !timestamp2(r.ingested_at) || r.observed_at <= previous || r.observed_at > r.ingested_at || r.ingested_at > f.check.checked_at || Date.parse(r.observed_at) > now || !Number.isFinite(r.value) || r.value < -5 || r.value > 20 || !/^[a-f0-9]{64}$/.test(r.sha256))
+      throw Error("Lectura de Rosario inv\xE1lida");
+    previous = r.observed_at;
+    if (existing.has(r.observed_at) && existing.get(r.observed_at) !== r.value)
+      throw Error("Lectura contradictoria para Rosario");
+    if (r.observed_at <= latest2 || r.observed_at.slice(0, 10) < data.metadata.start) continue;
+    added.push({
+      station_id: station.id,
+      series_id: "34",
+      kind: "observation",
+      unit: "m",
+      source: PNA_CURRENT,
+      value: r.value,
+      observed_at: r.observed_at,
+      ingested_at: r.ingested_at,
+      source_updated_at: null,
+      published_at: null,
+      quality: [
+        "source_quality_unverified",
+        "pna_port_id_matches_ina_external_id",
+        "normalized_series_ina_34_pna_port_280",
+        "pna_latest_direct_observation",
+        "pna_civil_time_converted_argentina_utc_minus_03",
+        "threshold_validity_unknown",
+        "pna_cloudflare_worker",
+        "sha256_" + r.sha256
+      ],
+      raw_file: "Original privado PNA",
+      trend_m_per_day: null,
+      status: status(r.value, station.alert, station.evacuation)
+    });
+  }
+  const last = f.readings.at(-1);
+  if (latest2 > last.observed_at) return data;
+  const day = last.observed_at.slice(0, 10);
+  return {
+    ...data,
+    measurements: added.length ? [...data.measurements, ...added].sort((a, b) => a.observed_at.localeCompare(b.observed_at)) : data.measurements,
+    metadata: {
+      ...data.metadata,
+      end: day > data.metadata.end ? day : data.metadata.end,
+      generated_at: last.ingested_at > data.metadata.generated_at ? last.ingested_at : data.metadata.generated_at,
+      pna_status: {
+        available: f.check.ok && now - Date.parse(f.check.checked_at) < 2 * 36e5,
+        checked_at: f.check.checked_at,
+        latest_observed_at: last.observed_at,
+        latest_value_m: last.value
+      }
+    }
+  };
+}
+
+// config/rosario-feed.json
+var rosario_feed_default = { endpoint: "https://pulso-rosario.agustin21089.workers.dev/v1/rosario" };
+
+// scripts/pages-refresh-entry.ts
+import { createHash as createHash5 } from "node:crypto";
+import { readFile as readFile5 } from "node:fs/promises";
+
+// src/ingest-public.ts
+import { readFile as readFile3, writeFile as writeFile3 } from "node:fs/promises";
+import { createHash as createHash3 } from "node:crypto";
+
+// src/connectors/transport.ts
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+var exec = promisify(execFile);
+var Transport = class {
+  records = [];
+  offline;
+  acquiredAt;
+  rawRoot;
+  constructor(offline, acquiredAt = (/* @__PURE__ */ new Date()).toISOString(), rawRoot = "data/raw") {
+    this.offline = offline;
+    this.acquiredAt = acquiredAt;
+    this.rawRoot = rawRoot;
+  }
+  async get(name, url, options) {
+    return this.request(name, url, void 0, options);
+  }
+  async post(name, url, payload) {
+    return this.request(name, url, JSON.stringify(payload));
+  }
+  async request(name, url, requestBody, options = { timeoutSeconds: 45, retries: 2 }) {
+    if (!Number.isInteger(options.timeoutSeconds) || options.timeoutSeconds < 1 || options.timeoutSeconds > 45 || !Number.isInteger(options.retries) || options.retries < 0 || options.retries > 2)
+      throw Error("Opciones de transporte inv\xE1lidas");
+    const alias = `${this.rawRoot}/${name}`;
+    let body;
+    let ingested_at = this.acquiredAt;
+    if (this.offline) {
+      body = await readFile(alias, "utf8");
+      const records = JSON.parse(
+        await readFile(`${this.rawRoot}/manifest.json`, "utf8")
+      );
+      const original = records.find((r) => (r.alias ?? r.path) === alias);
+      if (!original) throw Error(`Sin procedencia para ${name}`);
+      if (original.url !== url || (original.method ?? "GET") !== (requestBody === void 0 ? "GET" : "POST") || original.request_body !== requestBody)
+        throw Error(`La solicitud no coincide con la procedencia: ${name}`);
+      if (createHash("sha256").update(body).digest("hex") !== original.sha256)
+        throw Error(`Integridad fallida: ${name}`);
+      ingested_at = original.ingested_at;
+    } else {
+      const result2 = await exec(
+        "curl",
+        [
+          "--fail",
+          "--location",
+          "--silent",
+          "--show-error",
+          "--max-time",
+          String(options.timeoutSeconds),
+          "--retry",
+          String(options.retries),
+          "--retry-delay",
+          "1",
+          "--retry-max-time",
+          String(options.timeoutSeconds * (options.retries + 1)),
+          ...requestBody === void 0 ? [] : [
+            "--request",
+            "POST",
+            "--header",
+            "Content-Type: application/json; charset=utf-8",
+            "--data-binary",
+            requestBody
+          ],
+          url
+        ],
+        { maxBuffer: 40 * 1024 * 1024 }
+      );
+      body = result2.stdout;
+    }
+    const sha256 = createHash("sha256").update(body).digest("hex");
+    const path = `${this.rawRoot}/objects/${sha256}`;
+    await mkdir(`${this.rawRoot}/objects`, { recursive: true });
+    try {
+      await writeFile(path, body, { flag: "wx" });
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      if (createHash("sha256").update(await readFile(path)).digest("hex") !== sha256)
+        throw Error(`Objeto original alterado: ${name}`);
+    }
+    const record = {
+      url,
+      path,
+      alias,
+      sha256,
+      ingested_at,
+      ...requestBody === void 0 ? {} : { method: "POST", request_body: requestBody }
+    };
+    this.records.push(record);
+    return { body, record };
+  }
+  async saveAliases() {
+    for (const r of this.records) {
+      await writeFile(r.alias, await readFile(r.path));
+    }
+    await writeFile(
+      `${this.rawRoot}/manifest.json`,
+      JSON.stringify(this.records, null, 2) + "\n"
+    );
+  }
+};
 
 // config/stations.json
 var stations_default = [
@@ -2424,7 +2506,7 @@ function object2(value) {
     throw Error("Objeto Yacyret\xE1 inv\xE1lido");
   return value;
 }
-function timestamp2(value) {
+function timestamp3(value) {
   if (typeof value !== "string" || !isDay(value.slice(0, 10)) || !/(Z|[+-]\d{2}:\d{2})$/.test(value) || !Number.isFinite(Date.parse(value)))
     throw Error("Fecha Yacyret\xE1 sin zona v\xE1lida");
   return new Date(value).toISOString();
@@ -2432,7 +2514,7 @@ function timestamp2(value) {
 function normalizeYacyretaDaily(catalog, acquisitions, start, end, acquiredAt) {
   if (!isDay(start) || !isDay(end) || start >= end)
     throw Error("Intervalo Yacyret\xE1 inv\xE1lido");
-  const acquired = Date.parse(timestamp2(acquiredAt));
+  const acquired = Date.parse(timestamp3(acquiredAt));
   const days = /* @__PURE__ */ new Map();
   for (const spec of yacyreta_default) {
     const s = object2(catalog.find((s2) => object2(s2).id === spec.series_id));
@@ -2446,7 +2528,7 @@ function normalizeYacyretaDaily(catalog, acquisitions, start, end, acquiredAt) {
     for (const value of a.body) {
       const row = object2(value);
       if (row.series_id !== spec.series_id) throw Error("Serie de caudal incorrecta");
-      const observed = timestamp2(row.timestart), periodEnd = timestamp2(row.timeend);
+      const observed = timestamp3(row.timestart), periodEnd = timestamp3(row.timeend);
       if (Date.parse(periodEnd) - Date.parse(observed) !== 864e5 || observed.slice(11) !== "03:00:00.000Z")
         throw Error("La media diaria no tiene el intervalo argentino esperado");
       const day = observed.slice(0, 10);
@@ -2485,7 +2567,7 @@ function normalizeYacyretaDaily(catalog, acquisitions, start, end, acquiredAt) {
         source: a.record.url,
         observed_at: observed,
         period_end: periodEnd,
-        source_updated_at: row.timeupdate == null ? null : timestamp2(row.timeupdate),
+        source_updated_at: row.timeupdate == null ? null : timestamp3(row.timeupdate),
         raw_file: a.record.path
       };
     }
@@ -2846,7 +2928,11 @@ async function refreshPublicData(options = {}) {
       `${base3}/raw`
     );
     const ina = await ingestIna(t, start, end);
-    const pna = await ingestPnaRosario(
+    const rosario = ina.stations.find((s) => s.id === "ina:34");
+    const pna = options.useRosarioFeed && !t.offline && rosario ? {
+      measurements: retainedPnaObservations(previous, rosario, ina.measurements, start, end, acquiredAt),
+      report: { port_id: "280", acquisition_failed: true, deferred_to_worker: true }
+    } : await ingestPnaRosario(
       t,
       ina.stations,
       ina.measurements,
@@ -3056,11 +3142,21 @@ if (!process.argv.includes("--offline")) {
     );
   }
 }
-var { dataset, report } = await refreshPublicData({
+var { dataset: snapshot, report } = await refreshPublicData({
   previousDataset,
+  useRosarioFeed: Boolean(rosario_feed_default.endpoint),
   sourcesCSV,
   offline: process.argv.includes("--offline")
 });
+var dataset = snapshot;
+if (rosario_feed_default.endpoint && !process.argv.includes("--offline")) {
+  try {
+    dataset = mergeRosarioFeed(snapshot, await fetchRosarioFeed(rosario_feed_default.endpoint));
+    console.log("Rosario por Cloudflare", dataset.metadata.pna_status);
+  } catch (error) {
+    console.warn("Sin corte horario v\xE1lido. Se conserva la ingesta normal.", String(error));
+  }
+}
 var latest = dataset.measurements.filter((m) => m.station_id === "ina:34").at(-1)?.observed_at.slice(0, 10);
 var today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
 if (!dataset.discharges.some((d) => d.dam_id === "ina:yacyreta") || !stations_default.every(
@@ -3080,6 +3176,7 @@ console.log(
     {
       ...report,
       ...result,
+      ...rosario_feed_default.endpoint && !process.argv.includes("--offline") ? { pna: dataset.metadata.pna_status } : {},
       model: "constant_rate_scenario",
       warning: "Fechas hipot\xE9ticas; observaciones INA/PNA atribuidas y autorizadas por el responsable de PULSO, licencia espec\xEDfica no confirmada."
     },
