@@ -293,8 +293,8 @@ var Transport = class {
   offline;
   acquiredAt;
   rawRoot;
-  constructor(offline, acquiredAt = (/* @__PURE__ */ new Date()).toISOString(), rawRoot = "data/raw") {
-    this.offline = offline;
+  constructor(offline2, acquiredAt = (/* @__PURE__ */ new Date()).toISOString(), rawRoot = "data/raw") {
+    this.offline = offline2;
     this.acquiredAt = acquiredAt;
     this.rawRoot = rawRoot;
   }
@@ -3105,12 +3105,10 @@ var previousPointer = JSON.parse(
 );
 if (!/^data\/snapshots\/[a-f0-9]{16}$/.test(previousPointer.root))
   throw Error("Puntero previo inv\xE1lido");
-var previousDataset = JSON.parse(
-  await readFile5(
-    `${config.site_directory}/${previousPointer.root}/processed/dataset.json`,
-    "utf8"
-  )
-);
+var seed = await readFile5(`${config.site_directory}/${previousPointer.root}/processed/dataset.json`, "utf8");
+if (!previousPointer.root.endsWith(createHash5("sha256").update(seed).digest("hex").slice(0, 16)))
+  throw Error("Integridad del corte incluido inv\xE1lida");
+var previousDataset = JSON.parse(seed);
 if (!process.argv.includes("--offline")) {
   try {
     const base3 = new URL(config.base_path, "https://agustin21089.github.io/");
@@ -3142,11 +3140,17 @@ if (!process.argv.includes("--offline")) {
     );
   }
 }
-var { dataset: snapshot, report } = await refreshPublicData({
+var offline = process.argv.includes("--offline");
+var rosarioOnly = { dataset: previousDataset, report: { mode: "rosario" } };
+var { dataset: snapshot, report } = !offline && process.env.GITHUB_EVENT_NAME === "push" ? rosarioOnly : await refreshPublicData({
   previousDataset,
   useRosarioFeed: Boolean(rosario_feed_default.endpoint),
   sourcesCSV,
-  offline: process.argv.includes("--offline")
+  offline
+}).catch((error) => {
+  if (offline) throw error;
+  console.warn("::warning::Fall\xF3 la actualizaci\xF3n general. Se conserva el corte anterior y se consulta Rosario.", String(error));
+  return rosarioOnly;
 });
 var dataset = snapshot;
 if (rosario_feed_default.endpoint && !process.argv.includes("--offline")) {
