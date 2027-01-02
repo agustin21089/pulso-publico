@@ -275,18 +275,62 @@ function mergeRosarioFeed(data, payload, now = Date.now()) {
 var rosario_feed_default = { endpoint: "https://pulso-rosario.agustin21089.workers.dev/v1/rosario" };
 
 // scripts/pages-refresh-entry.ts
-import { createHash as createHash5 } from "node:crypto";
-import { readFile as readFile5 } from "node:fs/promises";
+import { createHash as createHash6 } from "node:crypto";
+import { readFile as readFile5, writeFile as writeFile6 } from "node:fs/promises";
+
+// src/connectors/unl.ts
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+var unlUrl = "https://cim.fich.unl.edu.ar/rios/parana/alturas";
+var argentinaDay = (time) => new Date(time - 3 * 36e5).toISOString().slice(0, 10);
+function parseUnl(html2, day) {
+  const text2 = (s) => s.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const date = new Intl.DateTimeFormat("es-AR", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "UTC"
+  }).format(new Date(day));
+  const page = text2(html2).toLowerCase();
+  if (!page.includes("correspondientes a la fecha " + date) || !page.includes("expresados en metros") || !page.includes("prefectura naval argentina"))
+    throw Error("Fecha, unidad o procedencia UNL no verificada");
+  const rows2 = [...html2.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map((r) => [...r[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((c) => text2(c[1])));
+  const matches = rows2.filter((r) => r[0] === "Rosario" && r[1] === "Paran\xE1");
+  if (!rows2.some((r) => r.slice(0, 3).join("|") === "Puerto|R\xEDo|Altura/Caudal") || matches.length !== 1 || matches[0].length !== 9 || !/^-?\d{1,2},\d{2}$/.test(matches[0][2]))
+    throw Error("Fila de Rosario UNL inv\xE1lida");
+  const value = Number(matches[0][2].replace(",", "."));
+  if (value < -5 || value > 20) throw Error("Nivel UNL fuera de rango");
+  return {
+    day,
+    value,
+    unit: "m",
+    port: "Rosario",
+    river: "Paran\xE1",
+    observed_at: null,
+    source: unlUrl,
+    provider: "CIM-FICH-UNL / Prefectura Naval Argentina"
+  };
+}
+async function fetchUnl(day) {
+  const response = await fetch(unlUrl, { redirect: "error", signal: AbortSignal.timeout(15e3) });
+  if (!response.ok) throw Error("UNL HTTP " + response.status);
+  const body = Buffer.from(await response.arrayBuffer());
+  const sha256 = createHash("sha256").update(body).digest("hex");
+  await mkdir("data/unl", { recursive: true });
+  await writeFile("data/unl/" + sha256 + ".html", body);
+  return { ...parseUnl(body.toString(), day), sha256, fetched_at: (/* @__PURE__ */ new Date()).toISOString() };
+}
 
 // src/ingest-public.ts
-import { readFile as readFile3, writeFile as writeFile3 } from "node:fs/promises";
-import { createHash as createHash3 } from "node:crypto";
+import { readFile as readFile3, writeFile as writeFile4 } from "node:fs/promises";
+import { createHash as createHash4 } from "node:crypto";
 
 // src/connectors/transport.ts
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { readFile, writeFile as writeFile2, mkdir as mkdir2 } from "node:fs/promises";
+import { createHash as createHash2 } from "node:crypto";
 var exec = promisify(execFile);
 var Transport = class {
   records = [];
@@ -319,7 +363,7 @@ var Transport = class {
       if (!original) throw Error(`Sin procedencia para ${name}`);
       if (original.url !== url || (original.method ?? "GET") !== (requestBody === void 0 ? "GET" : "POST") || original.request_body !== requestBody)
         throw Error(`La solicitud no coincide con la procedencia: ${name}`);
-      if (createHash("sha256").update(body).digest("hex") !== original.sha256)
+      if (createHash2("sha256").update(body).digest("hex") !== original.sha256)
         throw Error(`Integridad fallida: ${name}`);
       ingested_at = original.ingested_at;
     } else {
@@ -352,14 +396,14 @@ var Transport = class {
       );
       body = result2.stdout;
     }
-    const sha256 = createHash("sha256").update(body).digest("hex");
+    const sha256 = createHash2("sha256").update(body).digest("hex");
     const path = `${this.rawRoot}/objects/${sha256}`;
-    await mkdir(`${this.rawRoot}/objects`, { recursive: true });
+    await mkdir2(`${this.rawRoot}/objects`, { recursive: true });
     try {
-      await writeFile(path, body, { flag: "wx" });
+      await writeFile2(path, body, { flag: "wx" });
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      if (createHash("sha256").update(await readFile(path)).digest("hex") !== sha256)
+      if (createHash2("sha256").update(await readFile(path)).digest("hex") !== sha256)
         throw Error(`Objeto original alterado: ${name}`);
     }
     const record = {
@@ -375,9 +419,9 @@ var Transport = class {
   }
   async saveAliases() {
     for (const r of this.records) {
-      await writeFile(r.alias, await readFile(r.path));
+      await writeFile2(r.alias, await readFile(r.path));
     }
-    await writeFile(
+    await writeFile2(
       `${this.rawRoot}/manifest.json`,
       JSON.stringify(this.records, null, 2) + "\n"
     );
@@ -2587,8 +2631,8 @@ async function ingestYacyreta(t, start, end, catalog) {
 }
 
 // src/storage.ts
-import { readFile as readFile2, writeFile as writeFile2, mkdir as mkdir2, rename, rm } from "node:fs/promises";
-import { createHash as createHash2 } from "node:crypto";
+import { readFile as readFile2, writeFile as writeFile3, mkdir as mkdir3, rename, rm } from "node:fs/promises";
+import { createHash as createHash3 } from "node:crypto";
 function csv(records, headers) {
   const rows2 = records;
   return [
@@ -2730,13 +2774,13 @@ async function publishSnapshot(dataset2, report2, manifest, sources, base3 = "da
     contents[`exports/${name}.csv`] = csv(rows2, headers);
   if (Object.values(contents).some((v) => typeof v !== "string"))
     throw Error("Contenido de snapshot inv\xE1lido");
-  const id = createHash2("sha256").update(JSON.stringify(contents)).digest("hex").slice(0, 16);
+  const id = createHash3("sha256").update(JSON.stringify(contents)).digest("hex").slice(0, 16);
   const root = `${base3}/snapshots/${id}`, staging = `${base3}/snapshots/.stage-${id}-${process.pid}`;
-  await mkdir2(`${staging}/processed`, { recursive: true });
-  await mkdir2(`${staging}/exports`, { recursive: true });
+  await mkdir3(`${staging}/processed`, { recursive: true });
+  await mkdir3(`${staging}/exports`, { recursive: true });
   try {
     for (const [path, content] of Object.entries(contents))
-      await writeFile2(`${staging}/${path}`, content);
+      await writeFile3(`${staging}/${path}`, content);
     try {
       await rename(staging, root);
     } catch (e) {
@@ -2751,7 +2795,7 @@ async function publishSnapshot(dataset2, report2, manifest, sources, base3 = "da
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
-  await writeFile2(
+  await writeFile3(
     `${base3}/current.json.tmp`,
     JSON.stringify({ version: 1, root, id }, null, 2)
   );
@@ -2759,9 +2803,9 @@ async function publishSnapshot(dataset2, report2, manifest, sources, base3 = "da
   return root;
 }
 async function lockIngest(base3 = "data") {
-  await mkdir2(base3, { recursive: true });
+  await mkdir3(base3, { recursive: true });
   try {
-    await mkdir2(`${base3}/.ingest-lock`);
+    await mkdir3(`${base3}/.ingest-lock`);
   } catch (e) {
     if (e.code === "EEXIST")
       throw Error(
@@ -2974,7 +3018,7 @@ async function refreshPublicData(options = {}) {
       }
     });
     for (const r of t.records)
-      if (createHash3("sha256").update(await readFile3(r.path)).digest("hex") !== r.sha256)
+      if (createHash4("sha256").update(await readFile3(r.path)).digest("hex") !== r.sha256)
         throw Error("Original p\xFAblico alterado.");
     const report2 = {
       requested_start: start,
@@ -2998,7 +3042,7 @@ async function refreshPublicData(options = {}) {
     );
     return { root, dataset: dataset2, report: report2 };
   } catch (error) {
-    await writeFile3(
+    await writeFile4(
       `${base3}/last-failure.json`,
       JSON.stringify({ failed_at: acquiredAt, error: String(error) }, null, 2)
     );
@@ -3009,8 +3053,8 @@ async function refreshPublicData(options = {}) {
 }
 
 // src/static-public-site.ts
-import { readdir, readFile as readFile4, writeFile as writeFile4, mkdir as mkdir3, rm as rm2 } from "node:fs/promises";
-import { createHash as createHash4 } from "node:crypto";
+import { readdir, readFile as readFile4, writeFile as writeFile5, mkdir as mkdir4, rm as rm2 } from "node:fs/promises";
+import { createHash as createHash5 } from "node:crypto";
 async function writePublicSiteData(input, options) {
   const { directory, basePath, sourcesCSV: sourcesCSV2, workerTemplate } = options;
   if (!/^\/(?:[a-zA-Z0-9_-]+\/)*$/.test(basePath))
@@ -3018,11 +3062,11 @@ async function writePublicSiteData(input, options) {
   const dataset2 = publicationDataset(input);
   if (dataset2.measurements.some((m) => m.station_id.startsWith("local:")))
     throw Error("Se impide publicar una serie restringida.");
-  const body = JSON.stringify(dataset2), id = createHash4("sha256").update(body).digest("hex").slice(0, 16), root = `data/snapshots/${id}`;
+  const body = JSON.stringify(dataset2), id = createHash5("sha256").update(body).digest("hex").slice(0, 16), root = `data/snapshots/${id}`;
   await rm2(`${directory}/data/snapshots`, { recursive: true, force: true });
-  await mkdir3(`${directory}/${root}/processed`, { recursive: true });
-  await mkdir3(`${directory}/${root}/exports`, { recursive: true });
-  await writeFile4(`${directory}/${root}/processed/dataset.json`, body);
+  await mkdir4(`${directory}/${root}/processed`, { recursive: true });
+  await mkdir4(`${directory}/${root}/exports`, { recursive: true });
+  await writeFile5(`${directory}/${root}/processed/dataset.json`, body);
   const tables = {
     stations: dataset2.stations,
     water_levels: dataset2.measurements,
@@ -3044,12 +3088,12 @@ async function writePublicSiteData(input, options) {
     )
   };
   for (const [name, rows2] of Object.entries(tables))
-    await writeFile4(
+    await writeFile5(
       `${directory}/${root}/exports/${name}.csv`,
       csv(rows2, rows2.length ? [...new Set(rows2.flatMap((row) => Object.keys(row)))] : ["no_verified_records"])
     );
-  await writeFile4(`${directory}/${root}/exports/sources.csv`, sourcesCSV2);
-  await writeFile4(
+  await writeFile5(`${directory}/${root}/exports/sources.csv`, sourcesCSV2);
+  await writeFile5(
     `${directory}/data/current.json`,
     JSON.stringify({ version: 1, id, root })
   );
@@ -3060,7 +3104,7 @@ async function writePublicSiteData(input, options) {
       throw Error("Origen p\xFAblico de datos inv\xE1lido.");
     dataOrigin = u.href;
   }
-  await writeFile4(
+  await writeFile5(
     `${directory}/runtime.json`,
     JSON.stringify({ data_origin: dataOrigin })
   );
@@ -3075,18 +3119,18 @@ async function writePublicSiteData(input, options) {
       else if (!["sw.js", "precache.json"].includes(entry.name)) {
         if (!path.startsWith("territory/") || path === "territory/manifest.json") paths.push(basePath + path);
         digests.push(
-          path + ":" + createHash4("sha256").update(await readFile4(`${directory}/${path}`)).digest("hex")
+          path + ":" + createHash5("sha256").update(await readFile4(`${directory}/${path}`)).digest("hex")
         );
       }
     }
   }
   await walk("");
   paths.push(basePath);
-  const scope = "pulso-" + createHash4("sha256").update(basePath).digest("hex").slice(0, 8) + "-";
-  const revision = createHash4("sha256").update(JSON.stringify({ digests, basePath, workerTemplate, dataOrigin })).digest("hex").slice(0, 12);
+  const scope = "pulso-" + createHash5("sha256").update(basePath).digest("hex").slice(0, 8) + "-";
+  const revision = createHash5("sha256").update(JSON.stringify({ digests, basePath, workerTemplate, dataOrigin })).digest("hex").slice(0, 12);
   const worker = workerTemplate.replace("__PULSO_CACHE_VERSION__", scope + revision).replace("__PULSO_CACHE_SCOPE__", scope).replace("__PULSO_DATA_ORIGIN__", JSON.stringify(dataOrigin));
-  await writeFile4(`${directory}/sw.js`, worker);
-  await writeFile4(`${directory}/precache.json`, JSON.stringify(paths));
+  await writeFile5(`${directory}/sw.js`, worker);
+  await writeFile5(`${directory}/precache.json`, JSON.stringify(paths));
   return {
     root,
     id,
@@ -3106,7 +3150,7 @@ var previousPointer = JSON.parse(
 if (!/^data\/snapshots\/[a-f0-9]{16}$/.test(previousPointer.root))
   throw Error("Puntero previo inv\xE1lido");
 var seed = await readFile5(`${config.site_directory}/${previousPointer.root}/processed/dataset.json`, "utf8");
-if (!previousPointer.root.endsWith(createHash5("sha256").update(seed).digest("hex").slice(0, 16)))
+if (!previousPointer.root.endsWith(createHash6("sha256").update(seed).digest("hex").slice(0, 16)))
   throw Error("Integridad del corte incluido inv\xE1lida");
 var previousDataset = JSON.parse(seed);
 if (!process.argv.includes("--offline")) {
@@ -3126,7 +3170,7 @@ if (!process.argv.includes("--offline")) {
     );
     if (!dataResponse.ok) throw Error("Datos previos no disponibles");
     const body = await dataResponse.text();
-    if (createHash5("sha256").update(body).digest("hex").slice(0, 16) !== pointer.root.split("/").at(-1))
+    if (createHash6("sha256").update(body).digest("hex").slice(0, 16) !== pointer.root.split("/").at(-1))
       throw Error("Integridad del corte previo inv\xE1lida");
     const live = JSON.parse(body);
     const latestPna = (d) => d.measurements.filter(
@@ -3161,14 +3205,27 @@ if (rosario_feed_default.endpoint && !process.argv.includes("--offline")) {
     console.warn("Sin corte horario v\xE1lido. Se conserva la ingesta normal.", String(error));
   }
 }
-var latest = dataset.measurements.filter((m) => m.station_id === "ina:34").at(-1)?.observed_at.slice(0, 10);
-var today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+var latest = dataset.measurements.filter((m) => m.station_id === "ina:34").map((m) => argentinaDay(Date.parse(m.observed_at))).sort().at(-1);
+var today = argentinaDay(Date.now());
+var daily = !offline && latest && latest < today ? await fetchUnl(today).catch((error) => {
+  console.warn("::warning::Sin respaldo UNL v\xE1lido", String(error));
+  return null;
+}) : null;
 if (!dataset.discharges.some((d) => d.dam_id === "ina:yacyreta") || !stations_default.every(
   (entry) => dataset.stations.some((s) => s.id === `ina:${entry.series_id}` && s.name === entry.name) && dataset.measurements.some((m) => m.station_id === `ina:${entry.series_id}`)
-) || !latest || latest < addDays(today, -2))
+) || !latest || !daily && latest < addDays(today, -2))
   throw Error(
     "Falta una estaci\xF3n configurada, sus observaciones, los caudales de Yacyret\xE1 o una lectura reciente de Rosario; se conserva la web publicada anterior."
   );
+var index = config.site_directory + "/index.html";
+var html = (await readFile5(index, "utf8")).replace(/<!--unl-->[\s\S]*?<!--end-unl-->/g, "");
+var notice = daily ? `<!--unl--><aside style="background:#083b48;color:white;padding:12px 16px;text-align:center;font:16px/1.55 system-ui">
+<strong>Rosario \xB7 ${daily.value.toFixed(2).replace(".", ",")} m</strong> \xB7 ${daily.day.split("-").reverse().join("/")} \xB7 Registro diario sin hora informada \xB7
+<a style="color:#a3f5e5" href="${daily.source}">CIM\u2013UNL / Prefectura</a>
+<small style="display:block">Respaldo diario. Los gr\xE1ficos conservan las mediciones con hora confirmada.</small></aside><!--end-unl-->` : "";
+if (daily && !html.includes("<body>")) throw Error("Falta el cuerpo de la p\xE1gina");
+await writeFile6(index, html.replace("<body>", "<body>" + notice));
+await writeFile6(config.site_directory + "/data/rosario-daily.json", JSON.stringify(daily));
 var result = await writePublicSiteData(dataset, {
   directory: config.site_directory,
   basePath: config.base_path,
